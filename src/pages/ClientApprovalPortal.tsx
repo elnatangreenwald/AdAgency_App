@@ -138,7 +138,7 @@ export function ClientApprovalPortal() {
                     </div>
                     <div className="flex items-center gap-2 flex-shrink-0">
                       <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${approvalStatusColor(item.status)}`}>
-                        {item.can_respond ? 'ממתין לאישורכם' : item.status === ST_DRAFT ? 'בעדכון' : item.status}
+                        {item.can_respond ? 'ממתין לאישורכם' : !item.available || item.status === ST_DRAFT ? 'בעדכון' : item.status}
                       </span>
                       {isOpen ? <ChevronUp className="w-4 h-4 text-gray-400" /> : <ChevronDown className="w-4 h-4 text-gray-400" />}
                     </div>

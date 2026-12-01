@@ -23,7 +23,9 @@ import {
   ST_APPROVED,
   ST_COMMENT,
   ST_DRAFT,
+  ST_LIVE,
   ST_WAITING,
+  VERSION_CHANGE_OPTIONS,
   approvalStatusColor,
   copyToClipboard,
   formatFileSize,
@@ -67,6 +69,7 @@ export function ApprovalDetail() {
   const [versionToDelete, setVersionToDelete] = useState<number | null>(null);
   const [versionOpen, setVersionOpen] = useState(false);
   const [versionNote, setVersionNote] = useState('');
+  const [versionNoteDetail, setVersionNoteDetail] = useState('');
   const [editOpen, setEditOpen] = useState(false);
   const [editForm, setEditForm] = useState({ title: '', description: '', project_name: '' });
   const [projectOptions, setProjectOptions] = useState<string[]>([]);
@@ -104,11 +107,20 @@ export function ApprovalDetail() {
     if (!files || files.length === 0 || !approvalId) return;
     setUploading(true);
     try {
-      for (const file of Array.from(files)) {
+      const list = Array.from(files);
+      let clientEmailSent = false;
+      for (let i = 0; i < list.length; i++) {
         setUploadPct(0);
-        await uploadApprovalFile(approvalId, file, (p) => setUploadPct(p));
+        const result = await uploadApprovalFile(approvalId, list[i], (p) => setUploadPct(p), i === list.length - 1);
+        clientEmailSent = clientEmailSent || result.clientEmailSent;
       }
-      toast({ title: 'הועלה', description: 'הקבצים הועלו בהצלחה', variant: 'success' });
+      toast({
+        title: 'הועלה',
+        description: clientEmailSent
+          ? 'הקבצים הועלו, הפריט ממתין לאישור הלקוח, ונשלח מייל'
+          : 'הקבצים הועלו והפריט ממתין לאישור הלקוח',
+        variant: 'success',
+      });
       await fetchApproval();
     } catch (error: any) {
       showError(error, 'שגיאה בהעלאת הקובץ');
@@ -148,12 +160,20 @@ export function ApprovalDetail() {
   const createVersion = async () => {
     setBusy(true);
     try {
-      const res = await apiClient.post(`/api/approvals/${approvalId}/versions`, { note: versionNote });
+      const res = await apiClient.post(`/api/approvals/${approvalId}/versions`, {
+        note: versionNote,
+        note_detail: versionNote === 'אחר' ? versionNoteDetail.trim() : '',
+      });
       if (res.data.success) {
         setApproval(res.data.approval);
         setVersionOpen(false);
         setVersionNote('');
-        toast({ title: 'נפתחה גרסה חדשה', description: 'העלו את הקבצים המתוקנים ושלחו ללקוח', variant: 'success' });
+        setVersionNoteDetail('');
+        toast({
+          title: 'נפתחה גרסה חדשה',
+          description: 'הגרסה במצב ממתין לאישור לקוח. העלו את הקבצים והלקוח יקבל מייל',
+          variant: 'success',
+        });
       }
     } catch (error: any) {
       showError(error, 'שגיאה בפתיחת גרסה חדשה');
@@ -245,7 +265,8 @@ export function ApprovalDetail() {
 
   const versions = approval.versions || [];
   const current = versions[versions.length - 1];
-  const isEditable = !!current && !current.response && approval.status !== ST_WAITING;
+  const isClosed = approval.status === ST_APPROVED || approval.status === ST_LIVE;
+  const isEditable = !!current && !current.response && !isClosed;
   const hasFiles = (current?.files?.length || 0) > 0;
   const canNewVersion = !!current && (!!current.response || !!current.sent_at);
 
@@ -405,13 +426,21 @@ export function ApprovalDetail() {
             </Select>
             <span className="text-sm text-gray-500">{APPROVAL_STATUS_DESCRIPTIONS[approval.status]}</span>
           </div>
+          <p data-tour="approval-detail-send-to-client" className="text-xs text-gray-500">
+            העלאת קבצים מעבירה את הפריט אוטומטית ל"{ST_WAITING}". אם הוגדר מייל לקוח בעמוד הלקוח, נשלחת אליו התראה עם קישור לחומרים.
+          </p>
           {approval.status === ST_DRAFT && !hasFiles && (
             <p className="text-xs text-amber-700">
-              כדי להעביר ל"{ST_WAITING}" צריך קודם להעלות לפחות קובץ אחד לגרסה הנוכחית.
+              בלי קבצים הפריט נשאר טיוטה. ברגע שמעלים קובץ הוא עובר ל"{ST_WAITING}".
+            </p>
+          )}
+          {approval.status === ST_WAITING && !hasFiles && (
+            <p className="text-xs text-amber-700">
+              הגרסה במצב "{ST_WAITING}". המייל ללקוח יישלח אחרי העלאת הקבצים.
             </p>
           )}
           {approval.status === ST_DRAFT && hasFiles && isEditable && (
-            <Button data-tour="approval-detail-send-to-client" type="button" size="sm" onClick={() => changeStatus(ST_WAITING)} disabled={busy || uploading}>
+            <Button type="button" size="sm" onClick={() => changeStatus(ST_WAITING)} disabled={busy || uploading}>
               <Send className="w-4 h-4 ml-1" /> שליחה ללקוח
             </Button>
           )}
@@ -517,21 +546,59 @@ export function ApprovalDetail() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={versionOpen} onOpenChange={setVersionOpen}>
+      <Dialog
+        open={versionOpen}
+        onOpenChange={(open) => {
+          setVersionOpen(open);
+          if (!open) {
+            setVersionNote('');
+            setVersionNoteDetail('');
+          }
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>פתיחת גרסה חדשה</DialogTitle>
             <DialogDescription>
-              גרסה {(current?.number || 0) + 1} תיפתח כטיוטה. מעלים אליה את הקבצים המתוקנים ושולחים שוב ללקוח, באותו קישור.
+              גרסה {(current?.number || 0) + 1} תיפתח בסטטוס ממתין לאישור לקוח. אחרי העלאת הקבצים הלקוח יקבל מייל, באותו קישור.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
             <Label>מה השתנה? (יוצג ללקוח)</Label>
-            <Textarea value={versionNote} onChange={(e) => setVersionNote(e.target.value)} rows={3} />
+            <Select
+              value={versionNote || undefined}
+              onValueChange={(value) => {
+                setVersionNote(value);
+                if (value !== 'אחר') setVersionNoteDetail('');
+              }}
+            >
+              <SelectTrigger>
+                <SelectValue placeholder="בחרו סוג תיקון" />
+              </SelectTrigger>
+              <SelectContent>
+                {VERSION_CHANGE_OPTIONS.map((option) => (
+                  <SelectItem key={option} value={option}>{option}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {versionNote === 'אחר' && (
+              <Textarea
+                value={versionNoteDetail}
+                onChange={(e) => setVersionNoteDetail(e.target.value)}
+                placeholder="תארו מה השתנה"
+                rows={3}
+                maxLength={500}
+              />
+            )}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setVersionOpen(false)}>ביטול</Button>
-            <Button onClick={createVersion} disabled={busy}>פתיחת גרסה</Button>
+            <Button
+              onClick={createVersion}
+              disabled={busy || !versionNote || (versionNote === 'אחר' && !versionNoteDetail.trim())}
+            >
+              פתיחת גרסה
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

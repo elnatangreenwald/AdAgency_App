@@ -63,7 +63,11 @@ if USE_DATABASE:
 
 # Import notifications module
 from backend.utils.notifications import create_notification
-from backend.utils.email import send_charge_notification_email, send_studio_notification_email
+from backend.utils.email import (
+    send_charge_notification_email,
+    send_studio_notification_email,
+    send_client_approval_ready_email,
+)
 from backend.utils import storage as studio_storage
 
 app = Flask(__name__)
@@ -2771,6 +2775,7 @@ ST_COMMENT = 'נשלחה הערת לקוח'
 ST_APPROVED = 'מאושר לקוח'
 ST_LIVE = 'עלה לאוויר'
 APPROVAL_STATUSES = [ST_DRAFT, ST_WAITING, ST_COMMENT, ST_APPROVED, ST_LIVE]
+VERSION_CHANGE_OPTIONS = ('תיקון טקסט', 'תיקון גרפיקה', 'אחר')
 # שמות סטטוסים מהגרסה הראשונה של המודול - ממופים בקריאה
 LEGACY_APPROVAL_STATUSES = {'נשלח ללקוח': ST_WAITING, 'נדרשים תיקונים': ST_COMMENT, 'אושר': ST_APPROVED}
 APPROVAL_PUBLIC_FIELDS_MAX = {'name': 100, 'comment': 3000}
@@ -2872,6 +2877,90 @@ def _notify_approval_status_change(approval, new_status, actor_id, actor_name, e
             )
     except Exception as e:
         print(f"[APPROVALS] status notify failed: {e}")
+
+
+_CLIENT_EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+
+
+def _is_client_email(value):
+    return bool(value and _CLIENT_EMAIL_RE.match(value) and len(value) <= 200)
+
+
+def _as_finalize(value, default=True):
+    """False only when the client explicitly says this upload is not the last in the batch."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ('0', 'false', 'no')
+
+
+def _approval_files_locked_reason(approval):
+    """למה אי אפשר להעלות קבצים לגרסה הנוכחית, או None אם מותר.
+    מותר להוסיף קבצים כל עוד הלקוח לא הגיב והפריט לא נסגר (אושר / עלה לאוויר),
+    גם אחרי שהסטטוס כבר ממתין לאישור — כדי שאפשר יהיה להעלות כמה קבצים ברצף."""
+    current = _current_version(approval)
+    if not current:
+        return 'אין גרסה פעילה'
+    if current.get('response') or approval.get('status') in (ST_APPROVED, ST_LIVE):
+        return 'לא ניתן להוסיף קבצים אחרי תגובת הלקוח או אחרי אישור. יש לפתוח גרסה חדשה.'
+    return None
+
+
+def _prepare_client_publish(approval, actor_id, actor_name):
+    """מסמן את הגרסה הנוכחית כממתינה ללקוח אם יש בה קבצים ועדיין אין תגובה.
+    לא שומר ולא שולח מייל. מחזיר True אם הסטטוס השתנה."""
+    current = _current_version(approval)
+    if not current or current.get('response') or not current.get('files'):
+        return False
+    if approval.get('status') in (ST_APPROVED, ST_LIVE):
+        return False
+
+    now = datetime.now().isoformat()
+    old_status = approval.get('status')
+    status_changed = old_status != ST_WAITING
+    if status_changed:
+        approval['status'] = ST_WAITING
+        approval.setdefault('history', []).append(_approval_history_entry(
+            'status_changed', actor_id, actor_name,
+            version=current.get('number'), **{'from': old_status, 'to': ST_WAITING}))
+    if not current.get('sent_at'):
+        current['sent_at'] = now
+    approval['updated_at'] = now
+    return status_changed
+
+
+def _email_client_waiting(approval):
+    """שולח למייל הלקוח (אם הוגדר) שהגרסה הנוכחית ממתינה לאישור. פעם אחת לכל גרסה.
+    מחזיר True רק אם המייל נשלח."""
+    current = _current_version(approval)
+    if approval.get('status') != ST_WAITING or not current or not current.get('files'):
+        return False
+    if current.get('client_notified_at'):
+        return False
+    client_id = approval.get('client_id')
+    if not client_id:
+        return False
+    portal = _get_or_create_portal(client_id)
+    recipient = (portal.get('notify_email') or '').strip()
+    if not recipient:
+        print(f"[APPROVALS] no client email for {client_id}, skip notification")
+        return False
+    link = _portal_public_url(portal['token']) if portal.get('token') else _approval_public_url(approval.get('token'))
+    sent = send_client_approval_ready_email(
+        recipient,
+        approval.get('client_name') or '',
+        approval.get('title') or '',
+        approval.get('project_name') or '',
+        current.get('number'),
+        link,
+    )
+    if not sent:
+        return False
+    current['client_notified_at'] = datetime.now().isoformat()
+    approval['updated_at'] = current['client_notified_at']
+    save_material_approval(approval)
+    return True
 
 
 def _approval_history_entry(action, by, by_name, **extra):
@@ -3102,6 +3191,7 @@ def api_approvals_client_page(client_id):
             'success': True,
             'client': {'id': client_id, 'name': client.get('name', ''), 'logo_url': client.get('logo_url')},
             'portal_url': _portal_public_url(portal['token']),
+            'notify_email': portal.get('notify_email') or '',
             'project_options': _client_project_options(client, portal),
             'approvals': approvals,
             'statuses': APPROVAL_STATUSES,
@@ -3144,6 +3234,39 @@ def api_approvals_add_project(client_id):
         return jsonify({'success': True, 'name': name,
                         'project_options': _client_project_options(client, portal)})
     except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/approvals/clients/<client_id>', methods=['PATCH'])
+@login_required
+@csrf.exempt
+def api_approvals_client_update(client_id):
+    """שמירת מייל הלקוח שמקבל התראה כשתוכן עובר לממתין לאישור."""
+    try:
+        client = _find_client(client_id)
+        if not client:
+            return jsonify({'success': False, 'error': 'הלקוח לא נמצא'}), 404
+        user_role = get_user_role(current_user.id)
+        clients_by_id = {client_id: client}
+        has_approval = any(
+            a.get('client_id') == client_id and _can_access_approval(current_user.id, user_role, a, clients_by_id)
+            for a in _all_approvals()
+        )
+        if not has_approval and not can_user_access_client(current_user.id, user_role, client):
+            return jsonify({'success': False, 'error': 'אין הרשאה ללקוח זה'}), 403
+        data = request.get_json(silent=True) or {}
+        if 'notify_email' not in data:
+            return jsonify({'success': False, 'error': 'חסר מייל'}), 400
+        email = (data.get('notify_email') or '').strip()
+        if email and not _is_client_email(email):
+            return jsonify({'success': False, 'error': 'כתובת מייל לא תקינה'}), 400
+        portal = _get_or_create_portal(client_id)
+        portal['notify_email'] = email
+        portal['updated_at'] = datetime.now().isoformat()
+        save_approval_portal(portal)
+        return jsonify({'success': True, 'notify_email': email})
+    except Exception as e:
+        print(f"Error in api_approvals_client_update: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
@@ -3278,6 +3401,9 @@ def api_approvals_update(approval_id):
                 current['sent_at'] = current.get('sent_at') or now
                 approval.setdefault('client_responses', []).append({'version': current.get('number'), **response})
 
+            if old_status == ST_WAITING and new_status != ST_WAITING:
+                current.pop('client_notified_at', None)
+
             approval['status'] = new_status
             approval.setdefault('history', []).append(_approval_history_entry(
                 'status_changed', current_user.id, actor_name,
@@ -3285,9 +3411,13 @@ def api_approvals_update(approval_id):
 
         approval['updated_at'] = now
         save_material_approval(approval)
+        client_email_sent = False
         if new_status and new_status != old_status:
             _notify_approval_status_change(approval, new_status, current_user.id, actor_name)
-        return jsonify({'success': True, 'approval': _enrich_approval(users, approval)})
+            if new_status == ST_WAITING:
+                client_email_sent = _email_client_waiting(approval)
+        return jsonify({'success': True, 'approval': _enrich_approval(users, approval),
+                        'client_email_sent': client_email_sent})
     except Exception as e:
         print(f"Error in api_approvals_update: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -3316,7 +3446,8 @@ def api_approvals_delete(approval_id):
 @login_required
 @csrf.exempt
 def api_approvals_new_version(approval_id):
-    """פתיחת גרסה חדשה (סבב תיקונים). הסטטוס חוזר לטיוטה עד העלאת הקבצים והשליחה."""
+    """פתיחת גרסה חדשה (סבב תיקונים). הסטטוס עובר לממתין לאישור לקוח.
+    המייל ללקוח נשלח כשמעלים קבצים לגרסה."""
     try:
         approval, err = _load_approval_for_user(approval_id)
         if err:
@@ -3326,6 +3457,14 @@ def api_approvals_new_version(approval_id):
             return jsonify({'success': False, 'error': 'הגרסה הנוכחית עדיין לא נשלחה ללקוח'}), 400
 
         data = request.get_json(silent=True) or {}
+        note = (data.get('note') or '').strip()
+        if note not in VERSION_CHANGE_OPTIONS:
+            return jsonify({'success': False, 'error': 'יש לבחור מה השתנה: תיקון טקסט, תיקון גרפיקה או אחר'}), 400
+        if note == 'אחר':
+            detail = (data.get('note_detail') or '').strip()[:500]
+            if not detail:
+                return jsonify({'success': False, 'error': 'בבחירת "אחר" יש לכתוב מה השתנה'}), 400
+            note = f'אחר: {detail}'
         users = load_users()
         actor_name = _user_name(users, current_user.id)
         now = datetime.now().isoformat()
@@ -3333,7 +3472,7 @@ def api_approvals_new_version(approval_id):
         approval.setdefault('versions', []).append({
             'number': number,
             'files': [],
-            'note': (data.get('note') or '').strip(),
+            'note': note,
             'created_at': now,
             'created_by': current_user.id,
             'created_by_name': actor_name,
@@ -3341,14 +3480,14 @@ def api_approvals_new_version(approval_id):
             'response': None,
         })
         old_status = approval.get('status')
-        approval['status'] = ST_DRAFT
+        approval['status'] = ST_WAITING
         approval.setdefault('history', []).append(_approval_history_entry(
             'new_version', current_user.id, actor_name,
-            version=number, **{'from': old_status, 'to': ST_DRAFT}))
+            version=number, **{'from': old_status, 'to': ST_WAITING}))
         approval['updated_at'] = now
         save_material_approval(approval)
-        if old_status != ST_DRAFT:
-            _notify_approval_status_change(approval, ST_DRAFT, current_user.id, actor_name)
+        if old_status != ST_WAITING:
+            _notify_approval_status_change(approval, ST_WAITING, current_user.id, actor_name)
         return jsonify({'success': True, 'approval': _enrich_approval(users, approval)})
     except Exception as e:
         print(f"Error in api_approvals_new_version: {e}")
@@ -3398,9 +3537,10 @@ def api_approvals_presign_upload():
         approval, err = _load_approval_for_user(data.get('approval_id'))
         if err:
             return err
+        locked = _approval_files_locked_reason(approval)
+        if locked:
+            return jsonify({'success': False, 'error': locked}), 400
         current = _current_version(approval)
-        if not current or current.get('response') or approval.get('status') == ST_WAITING:
-            return jsonify({'success': False, 'error': 'לא ניתן להוסיף קבצים לגרסה שכבר נשלחה. יש לפתוח גרסה חדשה.'}), 400
         if not studio_storage.is_configured():
             return jsonify({'success': True, 'mode': 'local'})
 
@@ -3425,9 +3565,10 @@ def api_approvals_upload_local(approval_id):
         approval, err = _load_approval_for_user(approval_id)
         if err:
             return err
+        locked = _approval_files_locked_reason(approval)
+        if locked:
+            return jsonify({'success': False, 'error': locked}), 400
         current = _current_version(approval)
-        if not current or current.get('response') or approval.get('status') == ST_WAITING:
-            return jsonify({'success': False, 'error': 'לא ניתן להוסיף קבצים לגרסה שכבר נשלחה'}), 400
         upload = request.files.get('file')
         if not upload or not upload.filename:
             return jsonify({'success': False, 'error': 'לא נבחר קובץ'}), 400
@@ -3453,6 +3594,7 @@ def api_approvals_upload_local(approval_id):
             size = os.path.getsize(path)
 
         users = load_users()
+        actor_name = _user_name(users, current_user.id)
         file_meta = {
             'id': str(uuid.uuid4()),
             'object_key': object_key,
@@ -3460,13 +3602,19 @@ def api_approvals_upload_local(approval_id):
             'size': size,
             'content_type': content_type,
             'uploaded_by': current_user.id,
-            'uploaded_by_name': _user_name(users, current_user.id),
+            'uploaded_by_name': actor_name,
             'uploaded_at': datetime.now().isoformat(),
         }
         current.setdefault('files', []).append(file_meta)
         approval['updated_at'] = file_meta['uploaded_at']
+        finalize = _as_finalize(request.form.get('finalize'), default=True)
+        status_changed = _prepare_client_publish(approval, current_user.id, actor_name) if finalize else False
         save_material_approval(approval)
-        return jsonify({'success': True, 'file': file_meta})
+        if status_changed:
+            _notify_approval_status_change(approval, ST_WAITING, current_user.id, actor_name)
+        emailed = _email_client_waiting(approval) if finalize else False
+        return jsonify({'success': True, 'file': file_meta, 'status': approval.get('status'),
+                        'client_email_sent': emailed})
     except Exception as e:
         print(f"Error in api_approvals_upload_local: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -3485,11 +3633,13 @@ def api_approvals_register_file(approval_id):
         object_key = data.get('object_key')
         if not object_key or not object_key.startswith(f"approvals/{approval_id}/"):
             return jsonify({'success': False, 'error': 'מזהה קובץ לא תקין'}), 400
+        locked = _approval_files_locked_reason(approval)
+        if locked:
+            return jsonify({'success': False, 'error': locked}), 400
         current = _current_version(approval)
-        if not current or current.get('response') or approval.get('status') == ST_WAITING:
-            return jsonify({'success': False, 'error': 'לא ניתן להוסיף קבצים לגרסה שכבר נשלחה'}), 400
 
         users = load_users()
+        actor_name = _user_name(users, current_user.id)
         file_meta = {
             'id': str(uuid.uuid4()),
             'object_key': object_key,
@@ -3497,13 +3647,19 @@ def api_approvals_register_file(approval_id):
             'size': data.get('size'),
             'content_type': data.get('content_type'),
             'uploaded_by': current_user.id,
-            'uploaded_by_name': _user_name(users, current_user.id),
+            'uploaded_by_name': actor_name,
             'uploaded_at': datetime.now().isoformat(),
         }
         current.setdefault('files', []).append(file_meta)
         approval['updated_at'] = file_meta['uploaded_at']
+        finalize = _as_finalize(data.get('finalize'), default=True)
+        status_changed = _prepare_client_publish(approval, current_user.id, actor_name) if finalize else False
         save_material_approval(approval)
-        return jsonify({'success': True, 'file': file_meta})
+        if status_changed:
+            _notify_approval_status_change(approval, ST_WAITING, current_user.id, actor_name)
+        emailed = _email_client_waiting(approval) if finalize else False
+        return jsonify({'success': True, 'file': file_meta, 'status': approval.get('status'),
+                        'client_email_sent': emailed})
     except Exception as e:
         print(f"Error in api_approvals_register_file: {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -3583,11 +3739,17 @@ def _public_file_payload(f, local_url):
 
 def _public_approval_payload(approval, file_url_base):
     """רק השדות שבטוח לחשוף ללקוח - ללא מזהי משתמשים, token או מפתחות R2.
-    file_url_base: קידומת לכתובות קבצים מקומיים, אליה מצורף /<file_id>."""
-    sent_versions = [v for v in approval.get('versions', []) if v.get('sent_at')]
-    current = sent_versions[-1] if sent_versions else None
+    file_url_base: קידומת לכתובות קבצים מקומיים, אליה מצורף /<file_id>.
+    גרסה חדשה שעוד לא פורסמה (אין sent_at) לא מוצגת, והלקוח לא יכול להגיב על הסבב הקודם."""
+    versions = approval.get('versions') or []
+    latest = versions[-1] if versions else None
+    latest_published = bool(latest and latest.get('sent_at'))
+    sent_versions = [v for v in versions if v.get('sent_at')]
+    shown = latest if latest_published else (sent_versions[-1] if sent_versions else None)
     status = approval.get('status')
-    available = bool(current) and status != ST_DRAFT
+    round_open = latest_published or status != ST_WAITING
+    available = bool(shown) and status != ST_DRAFT and round_open
+    can_respond = bool(latest_published and status == ST_WAITING and not latest.get('response'))
     return {
         'title': approval.get('title'),
         'project_name': approval.get('project_name', ''),
@@ -3595,18 +3757,18 @@ def _public_approval_payload(approval, file_url_base):
         'client_name': approval.get('client_name'),
         'status': status,
         'available': available,
-        'can_respond': available and status == ST_WAITING and not current.get('response'),
+        'can_respond': can_respond,
         'version': {
-            'number': current.get('number'),
-            'note': current.get('note', ''),
-            'sent_at': current.get('sent_at'),
+            'number': shown.get('number'),
+            'note': shown.get('note', ''),
+            'sent_at': shown.get('sent_at'),
             'files': [_public_file_payload(f, f"{file_url_base}/{f.get('id')}")
-                      for f in current.get('files', [])],
-            'response': current.get('response'),
+                      for f in shown.get('files', [])],
+            'response': shown.get('response'),
         } if available else None,
         'previous_responses': [
             {'version': v.get('number'), **v['response']}
-            for v in sent_versions[:-1] if v.get('response')
+            for v in sent_versions if v is not shown and v.get('response')
         ] if available else [],
     }
 
@@ -3729,7 +3891,8 @@ def _handle_public_response(approval, file_url_base):
             return jsonify({'success': False, 'error': 'יש לפרט אילו תיקונים נדרשים'}), 400
 
         current = _current_version(approval)
-        if approval.get('status') != ST_WAITING or not current or current.get('response'):
+        if (approval.get('status') != ST_WAITING or not current or not current.get('sent_at')
+                or not current.get('files') or current.get('response')):
             return jsonify({'success': False, 'error': 'לא ניתן להגיב על גרסה זו'}), 409
 
         now = datetime.now().isoformat()

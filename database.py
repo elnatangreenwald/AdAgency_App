@@ -224,7 +224,7 @@ class MaterialApproval(Base):
 
 class ApprovalPortal(Base):
     """עמוד אישור חומרים של לקוח (משותף ללקוח דרך token). id = client_id.
-    data מחזיק את רשימת שמות הפרויקטים שנוספו ידנית לאישורים."""
+    data מחזיק שמות פרויקטים שנוספו ידנית, ואת notify_email של הלקוח."""
     __tablename__ = 'approval_portals'
 
     id = Column(String, primary_key=True)

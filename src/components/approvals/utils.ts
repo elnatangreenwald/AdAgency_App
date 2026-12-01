@@ -8,6 +8,8 @@ export const ST_LIVE: ApprovalStatus = 'עלה לאוויר';
 
 export const APPROVAL_STATUSES: ApprovalStatus[] = [ST_DRAFT, ST_WAITING, ST_COMMENT, ST_APPROVED, ST_LIVE];
 
+export const VERSION_CHANGE_OPTIONS = ['תיקון טקסט', 'תיקון גרפיקה', 'אחר'] as const;
+
 export const APPROVAL_STATUS_DESCRIPTIONS: Record<ApprovalStatus, string> = {
   [ST_DRAFT]: 'הלקוח לא רואה את הפריט',
   [ST_WAITING]: 'הפריט מוצג ללקוח וממתין לאישור או להערה',

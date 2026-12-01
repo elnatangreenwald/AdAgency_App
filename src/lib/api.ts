@@ -132,7 +132,8 @@ export async function uploadStudioFile(
 export async function uploadApprovalFile(
   approvalId: string,
   file: File,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  finalize = true
 ) {
   const contentType = file.type || 'application/octet-stream';
   const presign = await apiClient.post('/api/approvals/uploads/presign', {
@@ -150,16 +151,23 @@ export async function uploadApprovalFile(
     }
   };
 
+  const resultOf = (data: { file?: unknown; status?: string; client_email_sent?: boolean }) => ({
+    file: data.file,
+    status: data.status,
+    clientEmailSent: !!data.client_email_sent,
+  });
+
   if (presign.data.mode === 'local') {
     const formData = new FormData();
     formData.append('file', file);
+    if (!finalize) formData.append('finalize', '0');
     const res = await apiFormClient.post(`/api/approvals/${approvalId}/files/upload_local`, formData, {
       onUploadProgress: reportProgress,
     });
     if (!res.data?.success) {
       throw new Error(res.data?.error || 'שגיאה בהעלאת הקובץ');
     }
-    return res.data.file;
+    return resultOf(res.data);
   }
 
   const { upload_url, object_key } = presign.data;
@@ -174,10 +182,11 @@ export async function uploadApprovalFile(
     original_name: file.name,
     size: file.size,
     content_type: contentType,
+    finalize,
   });
   if (!register.data?.success) {
     throw new Error(register.data?.error || 'שגיאה ברישום הקובץ');
   }
-  return register.data.file;
+  return resultOf(register.data);
 }
 

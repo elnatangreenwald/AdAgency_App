@@ -39,6 +39,8 @@ export function ApprovalClient() {
   const [projectFilter, setProjectFilter] = useState(ALL);
   const [statusFilter, setStatusFilter] = useState(ALL);
   const [addOpen, setAddOpen] = useState(false);
+  const [notifyEmail, setNotifyEmail] = useState('');
+  const [emailSaving, setEmailSaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -46,6 +48,7 @@ export function ApprovalClient() {
       if (res.data.success) {
         setClient(res.data.client);
         setPortalUrl(res.data.portal_url);
+        setNotifyEmail(res.data.notify_email || '');
         setProjectOptions(res.data.project_options || []);
         setApprovals(res.data.approvals || []);
       }
@@ -63,6 +66,34 @@ export function ApprovalClient() {
   useEffect(() => {
     load();
   }, [load]);
+
+  const saveNotifyEmail = async () => {
+    if (!clientId) return;
+    setEmailSaving(true);
+    try {
+      const res = await apiClient.patch(`/api/approvals/clients/${clientId}`, {
+        notify_email: notifyEmail.trim(),
+      });
+      if (res.data.success) {
+        setNotifyEmail(res.data.notify_email || '');
+        toast({
+          title: 'נשמר',
+          description: res.data.notify_email
+            ? 'הלקוח יקבל מייל כשתוכן יעבור לממתין לאישור'
+            : 'מייל הלקוח הוסר',
+          variant: 'success',
+        });
+      }
+    } catch (error: any) {
+      toast({
+        title: 'שגיאה',
+        description: error?.response?.data?.error || 'שגיאה בשמירת המייל',
+        variant: 'destructive',
+      });
+    } finally {
+      setEmailSaving(false);
+    }
+  };
 
   const handleCopy = async () => {
     const ok = await copyToClipboard(portalUrl);
@@ -142,6 +173,26 @@ export function ApprovalClient() {
               </a>
             </div>
             <p className="text-xs text-gray-500">הלקוח רואה בעמוד הזה את כל הפריטים שנשלחו אליו, ויכול לאשר או לבקש תיקונים.</p>
+          </div>
+
+          <div data-tour="approval-client-notify-email" className="space-y-2">
+            <Label>מייל הלקוח להתראות</Label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                type="email"
+                dir="ltr"
+                value={notifyEmail}
+                onChange={(e) => setNotifyEmail(e.target.value)}
+                placeholder="name@company.com"
+                className="sm:max-w-md"
+              />
+              <Button type="button" variant="outline" onClick={saveNotifyEmail} disabled={emailSaving}>
+                {emailSaving ? 'שומר...' : 'שמירת מייל'}
+              </Button>
+            </div>
+            <p className="text-xs text-gray-500">
+              כשתוכן עובר לסטטוס "ממתין לאישור לקוח" נשלח אוטומטית מייל לכתובת הזו, עם קישור לעמוד הלקוח.
+            </p>
           </div>
         </CardContent>
       </Card>

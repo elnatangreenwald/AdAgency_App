@@ -89,13 +89,23 @@ export function NewApprovalDialog({ open, onOpenChange, onCreated, fixedClientId
       if (!res.data.success) throw new Error(res.data.error || 'שגיאה ביצירת הבקשה');
       createdId = res.data.approval.id as string;
 
+      let clientEmailSent = false;
       for (let i = 0; i < files.length; i++) {
         setUploadLabel(`מעלה קובץ ${i + 1} מתוך ${files.length}: ${files[i].name}`);
         setUploadProgress(0);
-        await uploadApprovalFile(createdId, files[i], (p) => setUploadProgress(p));
+        const result = await uploadApprovalFile(createdId, files[i], (p) => setUploadProgress(p), i === files.length - 1);
+        clientEmailSent = clientEmailSent || result.clientEmailSent;
       }
 
-      toast({ title: 'נוצר', description: 'הבקשה נוצרה. בדקו את הקבצים ושלחו ללקוח.', variant: 'success' });
+      toast({
+        title: 'נוצר',
+        description: files.length
+          ? clientEmailSent
+            ? 'הקבצים הועלו, הפריט ממתין לאישור הלקוח, ונשלח מייל'
+            : 'הקבצים הועלו והפריט ממתין לאישור הלקוח'
+          : 'הבקשה נוצרה. העלאת קבצים תעביר אותה אוטומטית לממתין לאישור לקוח',
+        variant: 'success',
+      });
       close();
       onCreated(createdId);
     } catch (error: any) {
@@ -119,7 +129,7 @@ export function NewApprovalDialog({ open, onOpenChange, onCreated, fixedClientId
         <DialogHeader>
           <DialogTitle>בקשת אישור חדשה</DialogTitle>
           <DialogDescription>
-            הבקשה תיווצר כטיוטה. אחרי העלאת הקבצים שולחים אותה ללקוח, והיא תופיע בעמוד הלקוח המשותף.
+            אם מעלים קבצים, הפריט עובר אוטומטית לממתין לאישור לקוח ונשלח מייל לכתובת שהוגדרה בעמוד הלקוח. בלי קבצים הבקשה נשארת טיוטה.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -161,7 +171,7 @@ export function NewApprovalDialog({ open, onOpenChange, onCreated, fixedClientId
             />
           </div>
           <div className="space-y-2">
-            <Label>תיאור / הנחיות ללקוח</Label>
+            <Label>תיאור / הנחיות ללקוח (אופציונלי)</Label>
             <Textarea
               value={form.description}
               onChange={(e) => setForm({ ...form, description: e.target.value })}

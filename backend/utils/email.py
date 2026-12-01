@@ -404,3 +404,93 @@ def send_form_email(form_title, client_name, form_submission, uploaded_files, fo
         import traceback
         traceback.print_exc()
         return False
+
+
+def send_client_approval_ready_email(recipient_email, client_name, title, project_name, version_number, portal_url):
+    """Email the client that new material is waiting for their approval.
+
+    Returns True on success, False otherwise. Does not raise.
+    """
+    from datetime import datetime
+    from html import escape
+
+    if not recipient_email:
+        print("[APPROVAL EMAIL] No recipient - skipping")
+        return False
+
+    try:
+        smtp = get_smtp_config()
+        if not smtp['username'] or not smtp['password']:
+            print("[WARNING] Email disabled - no SMTP configuration")
+            return False
+
+        safe_client = escape(client_name or '')
+        safe_title = escape(title or 'אישור חומרים')
+        safe_project = escape(project_name or '')
+        safe_version = escape(str(version_number or ''))
+        safe_url = escape(portal_url or '', quote=True)
+        current_time = datetime.now().strftime('%d/%m/%Y %H:%M')
+
+        project_row = ''
+        if safe_project:
+            project_row = f"""
+                    <div style='padding: 10px 0; border-bottom: 1px solid #e2e8f0; text-align: right;'>
+                        <div style='color: #64748b; font-size: 13px;'>פרויקט</div>
+                        <div style='color: #1e293b; font-size: 15px; font-weight: 500;'>{safe_project}</div>
+                    </div>"""
+
+        email_body = f"""
+        <html dir='rtl' lang='he'>
+        <head><meta charset='UTF-8'></head>
+        <body style='font-family: Heebo, Arial, sans-serif; direction: rtl; text-align: right; background: #f5f5f5; margin: 0; padding: 0;'>
+            <div style='max-width: 520px; margin: 0 auto; padding: 20px;'>
+                <div style='background: linear-gradient(135deg, #0d6e7d, #043841); color: white; padding: 20px; border-radius: 12px 12px 0 0; text-align: center;'>
+                    <h1 style='margin: 0; font-size: 20px;'>תוכן חדש ממתין לאישור</h1>
+                </div>
+                <div style='background: white; padding: 24px; border-radius: 0 0 12px 12px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);'>
+                    <p style='font-size: 16px; color: #1e293b;'>שלום,</p>
+                    <p style='font-size: 16px; color: #1e293b;'>נכנס למערכת תוכן חדש שממתין לאישורכם.</p>
+                    <div style='padding: 10px 0; border-bottom: 1px solid #e2e8f0; text-align: right;'>
+                        <div style='color: #64748b; font-size: 13px;'>לקוח</div>
+                        <div style='color: #1e293b; font-size: 15px; font-weight: 500;'>{safe_client}</div>
+                    </div>
+                    <div style='padding: 10px 0; border-bottom: 1px solid #e2e8f0; text-align: right;'>
+                        <div style='color: #64748b; font-size: 13px;'>כותרת</div>
+                        <div style='color: #1e293b; font-size: 15px; font-weight: 500;'>{safe_title}</div>
+                    </div>
+                    {project_row}
+                    <div style='padding: 10px 0; border-bottom: 1px solid #e2e8f0; text-align: right;'>
+                        <div style='color: #64748b; font-size: 13px;'>גרסה</div>
+                        <div style='color: #1e293b; font-size: 15px; font-weight: 500;'>{safe_version}</div>
+                    </div>
+                    <div style='margin-top: 20px; text-align: center;'>
+                        <a href='{safe_url}' style='background: #043841; color: white; padding: 12px 28px; text-decoration: none; border-radius: 8px; display: inline-block;'>צפייה בחומרים לאישור</a>
+                    </div>
+                    <div style='margin-top: 20px; padding-top: 15px; border-top: 1px solid #e2e8f0; color: #94a3b8; font-size: 12px; text-align: center;'>
+                        נשלח אוטומטית ב-{current_time}
+                    </div>
+                </div>
+            </div>
+        </body>
+        </html>
+        """
+
+        msg = MIMEMultipart('alternative')
+        msg['From'] = smtp['username']
+        msg['To'] = recipient_email
+        msg['Subject'] = f'תוכן חדש ממתין לאישור - {client_name or title}'
+        msg.attach(MIMEText(email_body, 'html', 'utf-8'))
+
+        server = smtplib.SMTP(smtp['server'], smtp['port'])
+        server.starttls()
+        server.login(smtp['username'], smtp['password'])
+        server.send_message(msg)
+        server.quit()
+
+        print(f"[SUCCESS] Client approval email sent to {recipient_email}")
+        return True
+    except Exception as e:
+        print(f"[ERROR] Error sending client approval email: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
